@@ -105,24 +105,78 @@ const cpi = () => ({ ...CPI0, ...(recs.get('cpi')?.data || {}) });
 const priceId = k => 'price:' + k;
 const prices = () => once('p', () => Object.fromEntries(alive('price').map(r => [r.data.key, r.data])));
 export function factor(date, table, now = today()) { if (!date) return 1; let f = 1; for (let y = +date.slice(0, 4) + 1; y <= +now.slice(0, 4); y++) f *= 1 + (table[y] || 0) / 100; return f; }
-function revalue(x) {
-  if (x.stage === 'الأرض') return { v: x.amount, m: 'land' };
+// المقترح: آخر سعر وحدة معروف للخامة، وإلا فالتضخم التراكمي منذ تاريخ الصرف حتى تاريخ التسعير
+function revalue(x, date) {
   const p = x.pkey && prices()[x.pkey]; if (p && x.qty > 0 && p.price > 0) return { v: x.qty * p.price, m: 'price' };
-  return { v: x.amount * factor(x.date, cpi()), m: 'cpi' };
+  return { v: x.amount * factor(x.date, cpi(), date), m: 'cpi' };
 }
-const valuation = () => once('v' + S.book, () => {
-  const o = { paid: 0, now: 0, byPrice: 0, byCpi: 0, stages: {}, land: 0 };
-  for (const x of leaves()) { if (x.stage === 'الأرض') { o.land += x.amount; continue; } const r = revalue(x), s = o.stages[x.stage] ??= { paid: 0, now: 0 }; o.paid += x.amount; o.now += r.v; s.paid += x.amount; s.now += r.v; r.m === 'price' ? o.byPrice += r.v : o.byCpi += r.v; }
-  const b = book()?.data || {}; o.landNow = b.landArea && b.landPrice ? b.landArea * b.landPrice : null; return o;
+const valuation = () => once('v' + S.book, () => { const o = { paid: 0, land: 0 }; for (const x of paid()) o[x.stage === 'الأرض' ? 'land' : 'paid'] += x.amount; return o; });
+/* ---------- إعادة التسعير ---------- */
+const r2 = v => Math.round(v * 100) / 100, J = '¦', pctOf = (n, b) => b ? (n / b - 1) * 100 : 0;
+const sgn = v => '\u2066' + (v > 0 ? '+' : '') + fmt(v, Math.abs(v) < 100 ? 1 : 0) + '%\u2069';
+const bnd = n => { const m = n % 100; return n === 1 ? 'بند واحد' : n === 2 ? 'بندان' : `${fmt(n)} ${m >= 3 && m <= 10 ? 'بنود' : m >= 11 ? 'بندًا' : 'بند'}`; };
+const rKey = x => [x.stage, x.group || (x.node || '').split(' > ')[0] || 'غير مصنف', (x.item || '').trim(), x.unit || ''].join(J);
+// كل بند صرف مرة واحدة: العمليات المتشابهة في الاسم والوحدة داخل بند العمل نفسه تُجمع معًا
+const rItems = () => once('ri' + S.book, () => {
+  const m = new Map(); for (const x of leaves()) { if (x.stage === 'الأرض') continue; const key = rKey(x), [s, g, i, u] = key.split(J), o = m.get(key) || { key, s, g, i, u, q: 0, p: 0, L: [] }; o.p += x.amount; o.q = x.qty > 0 && o.q != null ? o.q + x.qty : null; o.L.push(x); m.set(key, o); }
+  const L = [...m.values()]; L.forEach(o => { o.p = r2(o.p); if (o.q) o.q = Math.round(o.q * 1e4) / 1e4; }); return L.sort((a, b) => STAGES.indexOf(a.s) - STAGES.indexOf(b.s) || b.p - a.p);
 });
+const snaps = () => alive('snap', S.book).sort((a, c) => (c.data.date || '').localeCompare(a.data.date || '') || c.updated - a.updated);
+const rBaseMap = () => once('rb' + S.rp.base, () => new Map((recs.get(S.rp.base)?.data.lines || []).map(l => [[l.s, l.g, l.i, l.u].join(J), l])));
+const rBase = o => { const l = rBaseMap().get(o.key); return l ? r2(l.n + o.p - l.p) : o.p; }, rNow = o => S.rp.R[o.key] ?? rBase(o);
+const rSug = o => once('rs' + S.rp.date + o.key, () => { const R = o.L.map(x => revalue(x, S.rp.date)); return { v: r2(sum(R, z => z.v)), m: R.some(z => z.m === 'price') ? 'price' : 'cpi' }; });
+const rHit = o => !S.rp.q || lat(o.i + ' ' + o.g + ' ' + o.s).includes(lat(S.rp.q).trim());
+const rOf = id => rItems().filter(o => (id === '*' || o.key === id || o.key.startsWith(id + J)) && (id === '*' || rHit(o)));
+const rSet = (o, v) => { v = r2(v); if (Math.abs(v - rBase(o)) < .005) delete S.rp.R[o.key]; else S.rp.R[o.key] = v; };
+const rpK = () => 'bld-rp-' + (user?.id || '') + S.book;
+const rpStore = () => { const { sel, open, q, ...d } = S.rp; try { localStorage.setItem(rpK(), JSON.stringify(d)); } catch (e) {} };
+const rpLoad = () => { if (S.rp?.book === S.book) return S.rp; S.rp = null; try { const d = JSON.parse(localStorage.getItem(rpK()) || 'null'); if (d) S.rp = { ...d, sel: new Set(), open: new Set(), q: '' }; } catch (e) {} return S.rp; };
+const rpDrop = () => { S.rp = null; try { localStorage.removeItem(rpK()); } catch (e) {} };
+const rName = d => 'تسعير ' + dm(d);
+const rpNew = o => { S.rp = { book: S.book, id: '', name: rName(today()), date: today(), base: '', land: book().data.landPrice || null, R: {}, sel: new Set(), open: new Set(), q: '', ...o }; rpStore(); };
+// متوسط المتر بالتسعير الجديد، بنفس توزيع المبنى والسور المحفوظ في الدفتر
+const rAvg = () => { const A = book().data.builtArea; if (!A) return null; const by = new Map(); for (const o of rItems()) { const n = rNow(o); for (const x of o.L) { const id = x.parent || x.id; by.set(id, (by.get(id) || 0) + (o.p ? x.amount * n / o.p : n / o.L.length)); } } return adjCalc(book().data.split || {}, x => by.get(x.id) ?? x.amount).b / A; };
+const rTot = () => { const L = rItems(), a = book().data.landArea; return { paid: sum(L, o => o.p), base: sum(L, rBase), now: sum(L, rNow), n: L.filter(o => S.rp.R[o.key] != null).length, all: L.length, landNow: a && S.rp.land ? a * S.rp.land : null }; };
+function rRow(lv, id, t, meta) {
+  const o = lv === 2 && rItems().find(x => x.key === id), op = S.rp.open.has(id) || !!S.rp.q;
+  return `<div class="rr l${lv}" data-r="${esc(id)}"><input type="checkbox" data-rp="sel" aria-label="تحديد ${esc(t)}"><div class="rt">${lv < 2 ? `<button data-act="rtog" data-id="${esc(id)}" aria-expanded="${op}"><b>${esc(t)}</b></button>` : `<b>${esc(t)}</b>`}<i>${meta}</i><button class="link sm" data-act="rsug" data-id="${esc(id)}"></button></div><label><span>نسبة الرفع %</span><input data-rp="pct" inputmode="decimal" placeholder="0"></label>${o ? (o.q ? `<label><span>سعر ${esc(o.u || 'الوحدة')}</span><input data-rp="unit" inputmode="decimal"></label>` : '<label class="no"></label>') : '<label class="no"></label>'}<label><span>التكلفة الجديدة</span><input data-rp="tot" inputmode="decimal"></label></div>`;
+}
+function rList() {
+  const L = rItems().filter(rHit), out = [], R = S.rp, g1 = (A, f) => { const m = new Map(); A.forEach(o => { const k = f(o); m.has(k) ? m.get(k).push(o) : m.set(k, [o]); }); return [...m]; }, op = k => R.open.has(k) || R.q;
+  for (const [s, A] of g1(L, o => o.s)) { out.push(rRow(0, s, s, `دُفع ${neg(sum(A, o => o.p))} · ${bnd(A.length)}`)); if (op(s)) for (const [g, B] of g1(A, o => o.g)) { const k = s + J + g; out.push(rRow(1, k, g, `دُفع ${neg(sum(B, o => o.p))} · ${bnd(B.length)}`)); if (op(k)) for (const o of B) { const d = o.L.map(x => x.date).filter(Boolean).sort(); out.push(rRow(2, o.key, o.i, `دُفع ${neg(o.p, 2)}${o.q ? ` · ${neg(o.q, 3)} ${esc(o.u)}` : ''}${d.length ? ' · ' + (d[0].slice(0, 4) === d.at(-1).slice(0, 4) ? d[0].slice(0, 4) : d[0].slice(0, 4) + ' - ' + d.at(-1).slice(0, 4)) : ''}`)); } } }
+  return out.join('') || '<p class="hint pad">لا توجد بنود بهذا الاسم.</p>';
+}
+function rPatch() {
+  const R = S.rp, by = new Map(), add = (k, o) => by.has(k) ? by.get(k).push(o) : by.set(k, [o]); for (const o of rItems()) if (rHit(o)) { add(o.s, o); add(o.s + J + o.g, o); add(o.key, o); }
+  $$('.rr').forEach(e => { const L = by.get(e.dataset.r) || [], b = sum(L, rBase), n = sum(L, rNow), sg = sum(L, o => rSug(o).v), p = pctOf(n, b), f = k => $(`[data-rp=${k}]`, e), c = L.filter(o => R.sel.has(o.key)).length;
+    f('pct').value = Math.abs(p) < .005 ? '' : fmt(p, 2); f('tot').value = fmt(n, 2); if (f('unit')) f('unit').value = fmt(n / L[0].q, 2); f('sel').checked = c === L.length; f('sel').indeterminate = c > 0 && c < L.length; e.classList.toggle('ch', L.some(o => R.R[o.key] != null)); const q = $('[data-act=rsug]', e); q.textContent = `المقترح ${fmt(sg)} (${sgn(pctOf(sg, b))})`; q.title = L.length === 1 && rSug(L[0]).m === 'price' ? 'حسب آخر سعر وحدة مسجّل' : 'حسب التضخم منذ تاريخ الصرف وأسعار الخامات المسجّلة'; });
+  const T = rTot(), a = rAvg(); $('#rtot').innerHTML = `<b>${egp(T.now)}</b><i>${sgn(pctOf(T.now, T.paid))} عن المدفوع · المعدّل ${fmt(T.n)} من ${bnd(T.all)}${a ? ` · المتر ${neg(a)} ج.م` : ''}</i>`;
+  $('#rsel').hidden = !R.sel.size; $('#rseln').textContent = `المحدد: ${bnd(R.sel.size)}`; rpStore();
+}
+function rApply(L, f, msg) { const old = { ...S.rp.R }, rp = S.rp; L.forEach(o => rSet(o, f(o))); rPatch(); if (msg) toast(msg, () => { rp.R = old; if (S.page === 'reprice' && S.rp === rp) rPatch(); }); }
+const rPct = t => { const v = num(String(t).replace(/[%٪]/g, '')); if (v == null || v < -100 || v > 100000) { toast('اكتب نسبة صحيحة، مثل 40'); return null; } return v; };
+function rpChange(t) {
+  const k = t.dataset.rp;
+  if (k === 'name') { S.rp.name = t.value.trim(); return rpStore(); }
+  if (k === 'date') { const auto = S.rp.name === rName(S.rp.date) || !S.rp.name; if (!t.value) return render(); S.rp.date = t.value; if (auto) S.rp.name = rName(t.value); rpStore(); return render(); }
+  if (k === 'base') { S.rp.base = t.value; S.rp.R = {}; rpStore(); return render(); }
+  if (k === 'land') { S.rp.land = num(t.value) || null; rpStore(); return render(); }
+  const id = t.closest('.rr').dataset.r, L = rOf(id), many = L.length > 1 && 'عُدّل ' + bnd(L.length);
+  if (k === 'sel') { L.forEach(o => S.rp.sel[t.checked ? 'add' : 'delete'](o.key)); return rPatch(); }
+  if (!t.value.trim()) return rApply(L, rBase, many);
+  if (k === 'pct') { const v = rPct(t.value); return v == null ? rPatch() : rApply(L, o => rBase(o) * (1 + v / 100), many); }
+  const v = num(t.value), B = sum(L, rBase); if (v == null || (v < 0 && B >= 0)) { toast('اكتب رقمًا صحيحًا'); return rPatch(); }
+  if (k === 'unit') return rApply(L, o => v * o.q); if (L.length === 1) return rApply(L, () => v);
+  if (B <= 0) { toast('عدّل بنود هذه المجموعة كلًا على حدة'); return rPatch(); } rApply(L, o => rBase(o) * v / B, many);
+}
 // توزيع التكلفة بين المبنى والسور وما هو خارج متوسط المتر
 const SECS = { fence: ['بنود تخص السور والبوابات', 'اختر أين تُحسب كل تكلفة.'], mix: ['حسابات مشتركة بين المبنى والسور', 'اختر نصيب السور التقريبي من كل حساب.'], floor: ['أدوار لم تكتمل', 'مساحتها غير داخلة في المسطح المبني.'], other: ['بنود ليست من البناء نفسه', 'قد ترفع متوسط المتر دون أن تكون من تكلفة البناء.'], add: ['بنود أضفتها', 'اختر نصيب السور أو أخرج البند من المتوسط.'] };
 const AOPT = { fence: [['f', 100, 'السور كله'], ['f', 50, 'نصف ونصف'], ['b', 0, 'للمبنى كله']], mix: [['b', 0, 'للمبنى كله'], ['f', 25, 'السور 25%'], ['f', 33, 'السور 33%'], ['f', 50, 'السور 50%'], ['f', 75, 'السور 75%']], floor: [['x', 0, 'خارج المتوسط'], ['b', 0, 'داخل المتوسط']], other: [['x', 0, 'خارج المتوسط'], ['b', 0, 'داخل المتوسط']], add: [['b', 0, 'للمبنى كله'], ['f', 25, 'السور 25%'], ['f', 50, 'السور 50%'], ['f', 100, 'السور كله'], ['x', 0, 'خارج المتوسط']] };
 const code = x => x.id.split(':').pop();
 const adjList = () => once('adj' + S.book, () => { const d = book().data; let L = d.adj; if (!L) { L = group(paid().filter(x => x.stage !== 'الأرض'), 'group').filter(g => /سور|بواب/.test(g.k)).map(g => ({ k: 'g:' + g.k, t: g.k, sec: /^(ال)?سور/.test(g.k) ? 'fence' : 'mix', g: g.k, rec: /^(ال)?سور/.test(g.k) ? 0 : undefined })); L.push({ k: 's:أثاث وتجهيزات', t: 'أثاث وتجهيزات', sec: 'other', st: 'أثاث وتجهيزات', rec: 0 }); } return [...L, ...(d.adjAdd || []).map(g => ({ k: 'a:' + g, t: g, sec: 'add', g }))]; });
-const adjCalc = split => {
+const adjCalc = (split, val) => {
   const L = adjList(), o = { b: 0, f: 0, x: 0, sum: {} }, byE = new Map(), byG = new Map(), byS = new Map(); for (const a of L) { a.e?.forEach(c => byE.set(c, a)); if (a.g) byG.set(a.g, a); if (a.st) byS.set(a.st, a); }
-  for (const x of paid()) { if (x.stage === 'الأرض') continue; const a = byE.get(code(x)) || byG.get(x.group) || byS.get(x.stage), c = a && split[a.k], v = x.amount; if (a) o.sum[a.k] = (o.sum[a.k] || 0) + v; if (!c || c.to === 'b') o.b += v; else if (c.to === 'x') o.x += v; else { o.f += v * c.p / 100; o.b += v * (100 - c.p) / 100; } }
+  for (const x of paid()) { if (x.stage === 'الأرض') continue; const a = byE.get(code(x)) || byG.get(x.group) || byS.get(x.stage), c = a && split[a.k], v = val ? val(x) : x.amount; if (a) o.sum[a.k] = (o.sum[a.k] || 0) + v; if (!c || c.to === 'b') o.b += v; else if (c.to === 'x') o.x += v; else { o.f += v * c.p / 100; o.b += v * (100 - c.p) / 100; } }
   return o;
 };
 const alloc = () => once('al' + S.book, () => adjCalc(book()?.data.split || {}));
@@ -137,13 +191,13 @@ const bookName = d => [d.plot && 'قطعة ' + d.plot, d.zone && (/^\d+$/.test(d
 const uniq = k => [...new Set(entries().map(x => x[k]).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ar'));
 
 /* ---------- الواجهة ---------- */
-const NAV = [['home', 'الرئيسية'], ['list', 'المصروفات'], ['tree', 'البنود'], ['due', 'الأقساط'], ['rep', 'التقارير'], ['val', 'أسعار اليوم'], ['set', 'الإعدادات']];
+const NAV = [['home', 'الرئيسية'], ['list', 'المصروفات'], ['tree', 'البنود'], ['due', 'الأقساط'], ['rep', 'التقارير'], ['val', 'إعادة تسعير'], ['set', 'الإعدادات']];
 function shell(body) {
   const b = book();
   $('#app').innerHTML = `<header class="top"><button class="bookbtn" data-go="books" aria-label="تغيير الدفتر"><span class="mk">${MARK}</span><span class="bn"><b>${esc(b ? bookName(b.data) : APP)}</b><i id="sync"></i></span>${b ? IC.swap : ''}</button>
   ${b ? `<button class="btn pri addtop" data-act="add">${IC.plus}<span>تسجيل مصروف</span></button>` : ''}</header>
   <main>${user && sub && S.page !== 'sub' && sub.state !== 'owner' && (locked() || subDays() <= 7) ? `<button class="notice" data-go="sub">${IC.warn}<span><b>${locked() ? 'انتهت مدة الاستخدام: العرض والتصدير فقط' : `باقي ${subDays()} أيام على انتهاء المدة`}</b><i>اضغط لتفعيل الاشتراك السنوي</i></span></button>` : ''}${body}</main>
-  ${b ? `<nav>${NAV.map(([k, t]) => `<button data-go="${k}" ${S.page === k ? 'aria-current="page"' : ''}>${IC[k]}<span>${t}</span></button>`).join('')}</nav><button class="fab" data-act="add" aria-label="تسجيل مصروف">${IC.plus}</button>` : ''}`;
+  ${b ? `<nav>${NAV.map(([k, t]) => `<button data-go="${k}" ${S.page === k || k === 'val' && /^r(eprice|view)$/.test(S.page) ? 'aria-current="page"' : ''}>${IC[k]}<span>${t}</span></button>`).join('')}</nav><button class="fab" data-act="add" aria-label="تسجيل مصروف">${IC.plus}</button>` : ''}`;
   badge();
 }
 const MARK = `<svg viewBox="0 0 48 48" aria-hidden="true"><path class="m1" d="M8 42V20l14-9v31z"/><path class="m2" d="M22 42V11l18 9v22z"/><path class="m3" d="M12 25h6M12 31h6M12 37h6M27 22h8M27 28h8M27 34h8"/></svg>`;
@@ -178,7 +232,7 @@ const P = {
     if (!entries().length) return shell(`<div class="empty">${MARK}<h1>الدفتر جاهز</h1><p>سجّل أول مصروف، أو استورد مصروفاتك السابقة من ملف Excel.</p><div class="btns"><button class="btn pri" data-act="add">تسجيل مصروف</button><button class="btn" data-act="import">استيراد من Excel</button></div></div>`);
     const yrs = group(p.filter(x => x.date), x => x.date.slice(0, 4)).sort((a, c) => a.k.localeCompare(c.k));
     shell(`<section class="hero"><div><span>إجمالي ما دُفع</span><strong>${egp(tot)}</strong><i>${p.length} عملية${b.builtArea ? ` · متوسط المتر المبني ${neg(alloc().b / b.builtArea)} ج.م` : ''}</i>${b.builtArea ? '<button class="link inv" data-act="avg">ضبط متوسط المتر</button>' : ''}</div>
-      <dl><div><dt>البناء والتشطيب</dt><dd>${egp(v.paid)}</dd></div>${alloc().f ? `<div><dt>منها السور</dt><dd>${egp(alloc().f)}</dd></div>` : ''}<div><dt>الأرض</dt><dd>${egp(v.land)}</dd></div><div class="now"><dt>تكلفة البناء بأسعار اليوم</dt><dd>${egp(v.now)}</dd></div></dl></section>
+      <dl><div><dt>البناء والتشطيب</dt><dd>${egp(v.paid)}</dd></div>${alloc().f ? `<div><dt>منها السور</dt><dd>${egp(alloc().f)}</dd></div>` : ''}<div><dt>الأرض</dt><dd>${egp(v.land)}</dd></div></dl></section>
       ${rv.length ? `<button class="notice" data-act="review">${IC.warn}<span><b>${rv.length} عملية تحتاج مراجعتك</b><i>اضغط لاختيار القرار المناسب لكل عملية</i></span></button>` : ''}${entries().some(x => x.src && !x.ok) ? `<button class="notice calm" data-act="check">${IC.list}<span><b>طابق عملياتك مع ملف Excel</b><i>تمت مطابقة ${fmt(entries().filter(x => x.ok).length)} من ${fmt(entries().filter(x => x.src).length)}</i></span></button>` : ''}
       ${od.length || un.length ? `<section class="card"><h2>مستحقات قادمة</h2>${od.slice(0, 4).map(dueRow).join('')}${un.map(row).join('')}</section>` : ''}
       <div class="g2"><section class="card"><h2>التكلفة حسب المرحلة</h2>${bars(group(p, 'stage').map(g => ({ ...g, act: `data-filter="stage" data-v="${esc(g.k)}"` })), { pct: tot })}</section>
@@ -261,15 +315,32 @@ const P = {
     <section class="card flush" id="report"><div class="rh"><h2>${esc(bookName(book().data))}</h2><p>${R[S.rep]}${S.from || S.to ? ` · من ${S.from ? dm(S.from) : 'البداية'} إلى ${S.to ? dm(S.to) : 'اليوم'}` : ''} · صدر في ${dm(today())}</p></div>${repTable(tot)}</section>`);
   },
   val() {
-    const v = valuation(), b = book().data, keys = [...new Set(leaves().map(x => x.pkey).filter(Boolean).concat(Object.keys(prices())))], C = cpi(), snaps = alive('snap', S.book).sort((a, c) => c.data.date.localeCompare(a.data.date));
+    const keys = [...new Set(leaves().map(x => x.pkey).filter(Boolean).concat(Object.keys(prices())))], C = cpi(), N = snaps(), d = rpLoad();
     const last = k => leaves().find(x => x.pkey === k && x.date);
-    shell(`<div class="hd"><h1>إعادة التقييم بأسعار اليوم</h1><p>كم تتكلف نفس الأعمال لو نُفذت الآن؟ تقدير استرشادي وليس تقييمًا عقاريًا معتمدًا.</p></div>
-    <section class="hero"><div><span>تكلفة البناء والتشطيب اليوم</span><strong>${egp(v.now)}</strong><i>دُفع فعلًا ${neg(v.paid)} ج.م · التكلفة اليوم ${neg(v.paid ? v.now / v.paid : 0, 2)} ضعف المدفوع</i></div><dl><div><dt>محسوب بسعر الوحدة اليوم</dt><dd>${egp(v.byPrice)}</dd></div><div><dt>مقدّر بمعامل التضخم</dt><dd>${egp(v.byCpi)}</dd></div><div class="now"><dt>الأرض اليوم</dt><dd>${v.landNow ? egp(v.landNow) : '<button class="link inv" data-act="editbook">أدخل المساحة وسعر المتر</button>'}</dd></div></dl></section>
-    <div class="btns"><button class="btn pri" data-act="snap">حفظ هذا التقييم</button></div>
-    <section class="card"><h2>المدفوع مقابل تكلفة اليوم</h2><div class="leg"><span><i></i>المدفوع</span><span><i class="b2"></i>بأسعار اليوم</span></div>${bars(Object.entries(v.stages).map(([k, s]) => ({ k, v: s.paid, v2: s.now })).sort((a, c) => c.v2 - a.v2), { two: 1 })}</section>
-    <div class="g2"><section class="card"><h2>قائمة أسعار اليوم</h2><p class="hint">غيّر السعر فيُعاد الحساب فورًا. تُطبّق القائمة على كل دفاترك.</p>${keys.map(k => { const p = prices()[k] || {}, l = last(k), [n, u] = k.split(' | '); return `<div class="pr"><div><b>${esc(n)}</b><i>${esc(u || '')}${p.date ? ` · ${dm(p.date)}` : ''}${p.source ? ' · ' + esc(p.source) : ''}</i>${l ? `<i>آخر شراء: ${neg(l.price, 2)} في ${dm(l.date)}</i>` : ''}</div><input inputmode="decimal" data-price="${esc(k)}" value="${p.price ?? ''}" aria-label="سعر ${esc(n)}"></div>`; }).join('')}<button class="link" data-act="newprice">إضافة خامة أو مصنعية</button></section>
-    <div><section class="card"><h2>معدل التضخم السنوي %</h2><p class="hint">يُستخدم للبنود التي لا سعر لها في القائمة. المصدر: مؤشر أسعار المستهلكين، ورقم 2026 هو المعدل السنوي لشهر نوفمبر.</p><div class="cpi">${Object.keys(C).filter(y => y >= 2015).map(y => `<label>${y}<input inputmode="decimal" data-cpi="${y}" value="${C[y]}"></label>`).join('')}</div></section>
-    ${snaps.length ? `<section class="card"><h2>تقييمات محفوظة</h2>${snaps.map(s => `<div class="row st"><span class="rm"><b>${dm(s.data.date)}</b><i>المدفوع ${neg(s.data.paid)} ج.م</i></span><span class="ra"><b>${neg(s.data.now)}</b><button class="link" data-act="delrec" data-id="${s.id}">حذف</button></span></div>`).join('')}</section>` : ''}</div></div>`);
+    shell(`<div class="hd"><h1>إعادة تسعير المبنى</h1><p>قدّر تكلفة نفس الأعمال في أي وقت حسب تغير الأسعار، واحفظ كل تسعير بتاريخه. تقدير استرشادي وليس تقييمًا عقاريًا معتمدًا.</p></div>
+    ${d ? `<section class="card"><h2>تسعير لم يُحفظ</h2><p>${esc(d.name)} · المعدّل: ${bnd(Object.keys(d.R).length)}</p><div class="btns"><button class="btn pri" data-go="reprice">متابعة</button><button class="btn" data-act="rnew">بدء تسعير جديد</button></div></section>` : '<div class="btns"><button class="btn pri" data-act="rnew">إعادة تسعير</button></div>'}
+    ${N.length ? `<section class="card"><h2>التسعيرات المحفوظة</h2>${N.map((s, i) => { const x = s.data, q = N[i + 1]?.data; return `<button class="row" data-act="rview" data-id="${esc(s.id)}"><span class="rm"><b>${esc(x.name || rName(x.date))}</b><i>${dm(x.date)} · ${sgn(pctOf(x.now, x.paid))} عن المدفوع${q ? ` · ${sgn(pctOf(x.now, q.now))} عن التسعير السابق` : ''}</i></span><span class="ra"><b>${neg(x.now)}</b><i>ج.م</i></span></button>`; }).join('')}</section>` : `<section class="card"><h2>كيف تعمل؟</h2><ol class="steps"><li>اضغط «إعادة تسعير» لتظهر لك كل بنود الصرف بما دُفع فيها.</li><li>ارفع الأسعار بنسبة مئوية لكل البنود، أو لمجموعة منها، أو لبند واحد. ويمكنك كتابة السعر الجديد بيدك.</li><li>احفظ التسعير باسمه وتاريخه، وكرره متى تغيرت الأسعار لتقارن.</li></ol></section>`}
+    <section class="card"><details ${S.rdet ? 'open' : ''} id="rdet"><summary>أساس المقترحات: أسعار الخامات ومعدلات التضخم</summary><p class="hint">يقترح التطبيق سعرًا لكل بند من آخر سعر مسجّل للخامة، وإن لم يوجد فمن التضخم منذ تاريخ الصرف. لا يُطبَّق المقترح إلا إذا اخترته.</p><div class="g2"><div><h3>أسعار الخامات والمصنعيات</h3>${keys.map(k => { const p = prices()[k] || {}, l = last(k), [n, u] = k.split(' | '); return `<div class="pr"><div><b>${esc(n)}</b><i>${esc(u || '')}${p.date ? ` · ${dm(p.date)}` : ''}${p.source ? ' · ' + esc(p.source) : ''}</i>${l ? `<i>آخر شراء: ${neg(l.price, 2)} في ${dm(l.date)}</i>` : ''}</div><input inputmode="decimal" data-price="${esc(k)}" value="${p.price ?? ''}" aria-label="سعر ${esc(n)}"></div>`; }).join('')}<button class="link" data-act="newprice">إضافة خامة أو مصنعية</button></div>
+    <div><h3>معدل التضخم السنوي %</h3><p class="hint">المصدر: مؤشر أسعار المستهلكين، ورقم 2026 هو المعدل السنوي لشهر نوفمبر.</p><div class="cpi">${Object.keys(C).filter(y => y >= 2012).map(y => `<label>${y}<input inputmode="decimal" data-cpi="${y}" value="${C[y]}"></label>`).join('')}</div></div></div></details></section>`);
+    $('#rdet').ontoggle = e => { S.rdet = e.target.open; };
+  },
+  reprice() {
+    const R = rpLoad(), b = book().data; if (!R) { S.page = 'val'; return P.val(); } const N = snaps().filter(s => s.data.lines && s.id !== R.id);
+    shell(`<div class="hd"><h1>${R.id ? 'تعديل التسعير' : 'إعادة تسعير'}</h1><p>اكتب نسبة الرفع أو التكلفة الجديدة لأي مرحلة أو بند. ما لا تعدّله يبقى بتكلفته كما هي.</p></div>
+    <section class="card"><div class="f2"><label class="f"><span>اسم التسعير</span><input data-rp="name" maxlength="80" value="${esc(R.name)}"></label><label class="f"><span>تاريخ التسعير</span><input type="date" data-rp="date" value="${esc(R.date)}"></label></div><div class="f2">${N.length || R.base ? `<label class="f"><span>البدء من</span><select data-rp="base"><option value="">ما دُفع فعلًا</option>${N.map(s => `<option value="${esc(s.id)}" ${s.id === R.base ? 'selected' : ''}>${esc(s.data.name)}</option>`).join('')}</select></label>` : ''}${b.landArea ? `<label class="f"><span>سعر متر الأرض الآن (اختياري)</span><input data-rp="land" inputmode="decimal" value="${R.land ?? ''}"></label>` : ''}</div></section>
+    <section class="card"><h2>كل البنود دفعة واحدة</h2><div class="bulk"><label><span>نسبة الرفع %</span><input id="rall" inputmode="decimal" placeholder="مثل 40"></label><button class="btn pri" data-act="rall">تطبيق على الكل</button><button class="btn" data-act="rsug" data-id="*">اعتماد المقترح للكل</button><button class="btn" data-act="rreset" data-id="*">إلغاء كل التعديلات</button></div><p class="hint">${R.base ? 'النسبة تُحسب على التسعير الذي بدأت منه.' : 'النسبة تُحسب على ما دُفع.'} يمكنك بعدها تعديل أي بند وحده.</p></section>
+    <div class="filters"><label class="srch">${IC.list}<input id="rq" type="search" placeholder="ابحث عن بند، مثل: حديد" value="${esc(R.q)}" aria-label="بحث في البنود"></label></div>${R.q ? '<p class="hint">التحديد والتعديل على مستوى المجموعة يشمل نتائج البحث فقط.</p>' : ''}
+    <section class="card flush" id="rlist">${rList()}</section>
+    <div class="decbar"><div id="rsel" class="bulk"><b id="rseln"></b><label><span>نسبة الرفع %</span><input id="rselp" inputmode="decimal" placeholder="مثل 40"></label><button class="btn" data-act="rselp">تطبيق</button><button class="btn" data-act="rsels">المقترح</button><button class="btn" data-act="rselr">إلغاء تعديلها</button><button class="link" data-act="rselx">إزالة التحديد</button></div><span id="rtot"></span><button class="btn pri" data-act="rsave">حفظ التسعير</button></div>`);
+    rPatch();
+  },
+  rview() {
+    const s = recs.get(S.rv), x = s?.data; if (!x || s.deleted || s.book !== S.book) { S.page = 'val'; return P.val(); } const L = x.lines || [], G = (A, f) => { const m = new Map(); A.forEach(l => { const o = m.get(f(l)) || { k: f(l), p: 0, n: 0, A: [] }; o.p += l.p; o.n += l.n; o.A.push(l); m.set(f(l), o); }); return [...m.values()].sort((a, c) => c.n - a.n); }, T = G(L, l => l.s);
+    shell(`<div class="hd"><h1>${esc(x.name || rName(x.date))}</h1><p>${esc(bookName(book().data))}</p></div>
+    <section class="hero"><div><span>تكلفة البناء والتشطيب في ${dm(x.date)}</span><strong>${egp(x.now)}</strong><i>${sgn(pctOf(x.now, x.paid))} عن المدفوع</i></div><dl><div><dt>المدفوع فعلًا</dt><dd>${egp(x.paid)}</dd></div><div><dt>الفرق</dt><dd>${egp(x.now - x.paid)}</dd></div>${x.avg ? `<div><dt>متوسط المتر المبني</dt><dd>${egp(x.avg)}</dd></div>` : ''}${x.landNow ? `<div><dt>الأرض</dt><dd>${egp(x.landNow)}</dd></div><div class="now"><dt>المبنى والأرض</dt><dd>${egp(x.now + x.landNow)}</dd></div>` : ''}</dl></section>
+    <div class="btns"><button class="btn pri" data-act="rfrom" data-id="${esc(s.id)}">إعادة تقييم جديدة منه</button><button class="btn" data-act="redit" data-id="${esc(s.id)}">تعديل</button><button class="btn" data-act="rxls" data-id="${esc(s.id)}">تصدير Excel</button><button class="btn" data-act="print">طباعة</button><button class="btn dan" data-act="rdel" data-id="${esc(s.id)}">حذف</button></div>
+    <section class="card"><h2>المدفوع مقابل التسعير</h2><div class="leg"><span><i></i>المدفوع</span><span><i class="b2"></i>التسعير</span></div>${bars(T.map(o => ({ k: o.k, v: o.p, v2: o.n })), { two: 1 })}</section>
+    <section class="card flush"><div class="rh"><h2>${esc(x.name || '')}</h2><p>${esc(bookName(book().data))} · تقدير استرشادي</p></div><div class="tw"><table><thead><tr><th>البند</th><th>المدفوع</th><th>التسعير</th><th>التغير</th></tr></thead><tbody>${T.map(o => `<tr class="sub"><td>${esc(o.k)}</td><td>${neg(o.p)}</td><td>${neg(o.n)}</td><td><bdi dir="ltr">${sgn(pctOf(o.n, o.p))}</bdi></td></tr>${G(o.A, l => l.g).map(g => `<tr><td>${esc(g.k)}</td><td>${neg(g.p)}</td><td>${neg(g.n)}</td><td><bdi dir="ltr">${sgn(pctOf(g.n, g.p))}</bdi></td></tr>`).join('')}`).join('')}</tbody><tfoot><tr><td>الإجمالي</td><td>${neg(x.paid)}</td><td>${neg(x.now)}</td><td><bdi dir="ltr">${sgn(pctOf(x.now, x.paid))}</bdi></td></tr></tfoot></table></div></section>`);
   },
   set() {
     shell(`<div class="hd"><h1>الإعدادات</h1></div><div class="g2"><section class="card"><h2>بيانات الدفتر</h2><p>${esc(bookName(book().data))}</p><div class="btns"><button class="btn" data-act="editbook">تعديل بيانات القطعة</button><button class="btn" data-act="avg">ضبط متوسط المتر</button><button class="btn" data-go="books">كل الدفاتر</button><button class="btn dan" data-act="delbook">حذف الدفتر</button></div></section>
@@ -321,7 +392,7 @@ function entrySheet(x = {}, pre = {}) {
     <div class="f2"><label class="f"><span>مصدر الدفع</span><select name="pay"><option value="">غير محدد</option>${opt(x.pay && !PAY.includes(x.pay) ? [...PAY, x.pay] : PAY, x.pay)}</select></label><label class="f"><span>نوع التكلفة</span><select name="kind">${opt(KINDS, x.kind)}</select></label></div>
     <div class="f2">${fld('party', 'المورد أو الصنايعي', x.party, 'list="dl2" autocomplete="off"')}<label class="f"><span>الحالة</span><select name="status">${opt(['مدفوع', 'غير مدفوع'], x.status)}</select></label></div><datalist id="dl2">${uniq('party').map(i => `<option value="${esc(i)}">`).join('')}</datalist>
     <details ${x.group || x.note || x.pkey || img ? 'open' : ''}><summary>تفاصيل إضافية</summary><div class="f2">${fld('group', 'بند العمل', x.group, 'list="dl4" placeholder="مثل: سقف الأول"')}${fld('place', 'الدور', x.place, 'list="dl5"')}</div><datalist id="dl4">${uniq('group').map(i => `<option value="${esc(i)}">`).join('')}</datalist><datalist id="dl5">${[...new Set(['البدروم', 'الأرضي', 'الأول', 'الثاني', ...uniq('place')])].map(i => `<option value="${esc(i)}">`).join('')}</datalist>
-    <div class="f2"><label class="f"><span>التسعير بأسعار اليوم</span><select name="pkey"><option value="">بمعامل التضخم</option>${opt(pk, x.pkey)}</select></label><label class="f"><span>تابع لاتفاق</span><select name="deal"><option value="">لا</option>${deals().map(k => `<option value="${k.id}" ${k.id === x.deal ? 'selected' : ''}>${esc(k.data.title)}</option>`).join('')}</select></label></div>
+    <div class="f2"><label class="f"><span>الخامة في مقترحات التسعير</span><select name="pkey"><option value="">حسب التضخم</option>${opt(pk, x.pkey)}</select></label><label class="f"><span>تابع لاتفاق</span><select name="deal"><option value="">لا</option>${deals().map(k => `<option value="${k.id}" ${k.id === x.deal ? 'selected' : ''}>${esc(k.data.title)}</option>`).join('')}</select></label></div>
     ${fld('note', 'ملاحظات', x.note)}${x.src ? `<p class="hint">في ملف Excel: ${esc(srcText(x.src))}</p>` : ''}<div class="f"><span>صورة الإيصال</span><div id="im"></div></div></details>${isNew ? '' : '<button type="button" class="link dan" id="dele">حذف العملية</button>'}`, async (fd) => {
       const amount = num(fd.amount), qty = num(fd.qty), price = num(fd.price);
       if (!fd.item.trim()) return 'اكتب اسم البند.'; if (amount == null) return 'اكتب المبلغ بالأرقام.'; if (fd.qty.trim() && qty == null || fd.price.trim() && price == null) return 'الكمية والسعر يجب أن يكونا أرقامًا.';
@@ -375,7 +446,7 @@ function dealSheet(d) {
 const COLS = [['id', 'المعرّف'], ['date', 'التاريخ'], ['stage', 'المرحلة'], ['group', 'بند العمل'], ['item', 'البند'], ['kind', 'نوع التكلفة'], ['party', 'المورد أو الصنايعي'], ['unit', 'الوحدة'], ['qty', 'الكمية'], ['price', 'سعر الوحدة'], ['amount', 'المبلغ'], ['status', 'الحالة'], ['place', 'الدور'], ['pkey', 'مفتاح التسعير'], ['node', 'البند في الشجرة'], ['pay', 'مصدر الدفع'], ['deal', 'الاتفاق'], ['due', 'القسط'], ['note', 'ملاحظات'], ['review', 'للمراجعة'], ['src', 'الموضع في الملف الأصلي'], ['ok', 'تمت المطابقة']];
 const SYN = { item: ['البند', 'العملية', 'البيان', 'الوصف'], party: ['المورد أو الصنايعي', 'طرف', 'الطرف', 'المورد'], qty: ['الكمية', 'عدد الوحدات'], price: ['سعر الوحدة', 'السعر'], amount: ['المبلغ', 'التكلفة', 'القيمة'], kind: ['نوع التكلفة', 'النوع'] };
 const BK = [['plot', 'رقم القطعة'], ['zone', 'المنطقة'], ['city', 'المدينة'], ['auth', 'جهة الترخيص'], ['authName', 'اسم الجهة'], ['land', 'مصدر الأرض'], ['landArea', 'مساحة الأرض (م²)'], ['builtArea', 'المسطح المبني (م²)'], ['landPrice', 'سعر متر الأرض اليوم'], ['created', 'تاريخ إنشاء الدفتر']];
-const safeCell = v => v ?? '';
+const safeCell = v => v ?? '', RC = ['المعرّف', 'اسم التسعير', 'التاريخ', 'مبني على', 'سعر متر الأرض', 'قيمة الأرض', 'متوسط المتر', 'المرحلة', 'بند العمل', 'البند', 'الوحدة', 'الكمية', 'المدفوع', 'التسعير'];
 function wbOut(sheets, name) { const wb = XLSX.utils.book_new(); wb.Workbook = { Views: [{ RTL: true }] }; for (const [n, a, w] of sheets) { const ws = XLSX.utils.aoa_to_sheet(a); ws['!cols'] = (w || a[0].map(() => 18)).map(wch => ({ wch })); ws['!autofilter'] = a.length > 1 && a[0].length > 3 ? { ref: ws['!ref'] } : undefined; if (!ws['!autofilter']) delete ws['!autofilter']; XLSX.utils.book_append_sheet(wb, ws, n); } const u = URL.createObjectURL(new Blob([XLSX.write(wb, { type: 'array', bookType: 'xlsx' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })); const l = document.createElement('a'); l.href = u; l.download = name.replace(/[^\p{L}\p{M}\d ._-]/gu, '') + '.xlsx'; document.body.append(l); l.click(); l.remove(); setTimeout(() => URL.revokeObjectURL(u), 5000); }
 const W = [12, 12, 20, 28, 40, 14, 22, 10, 10, 12, 14, 12, 12, 28, 34, 16, 10, 10, 30, 50, 28, 14];
 function exportBook() {
@@ -383,7 +454,8 @@ function exportBook() {
   ['التفاصيل', [['معرّف العملية', 'البند', 'الكمية', 'الوحدة', 'السعر', 'المبلغ', 'البند في الشجرة', 'مفتاح التسعير', 'نوع التكلفة'], ...entries().flatMap(x => (x.lines || []).map(l => [x.id.split(':').pop(), l.item, l.qty, l.unit, l.price, l.amount, l.node, l.pkey, l.kind].map(safeCell)))], [14, 36, 10, 10, 12, 14, 36, 28, 14]],
   ['ضبط المتوسط', [['لا تعدّل هذه الورقة'], [JSON.stringify({ split: b.split, adj: b.adj, adjAdd: b.adjAdd })]], [60]],
   ['بنود مضافة', [['المرحلة', 'المسار'], ...alive('node').map(r => [r.data.stage, r.data.path])], [24, 50]],
-  ['أسعار اليوم', [['المفتاح', 'السعر', 'التاريخ', 'المصدر'], ...Object.values(prices()).map(p => [p.key, p.price, p.date, safeCell(p.source)])], [36, 12, 14, 40]], ['الاتفاقات', [['المعرّف', 'الاسم', 'الطرف', 'المرحلة', 'الإجمالي'], ...deals().map(d => [d.id, d.data.title, d.data.party, d.data.stage, d.data.total])]], ['الأقساط', [['المعرّف', 'الاتفاق', 'الاسم', 'المبلغ', 'التاريخ'], ...dues().map(d => [d.id, d.data.deal, d.data.title, d.data.amount, d.data.date])]]], `${APP} - ${bookName(b)} - ${today()}`);
+  ['أسعار اليوم', [['المفتاح', 'السعر', 'التاريخ', 'المصدر'], ...Object.values(prices()).map(p => [p.key, p.price, p.date, safeCell(p.source)])], [36, 12, 14, 40]], ['الاتفاقات', [['المعرّف', 'الاسم', 'الطرف', 'المرحلة', 'الإجمالي'], ...deals().map(d => [d.id, d.data.title, d.data.party, d.data.stage, d.data.total])]], ['الأقساط', [['المعرّف', 'الاتفاق', 'الاسم', 'المبلغ', 'التاريخ'], ...dues().map(d => [d.id, d.data.deal, d.data.title, d.data.amount, d.data.date])]],
+  ['التسعيرات', [RC, ...snaps().filter(r => r.data.lines).flatMap(({ id, data: x }) => x.lines.map(l => [id, x.name, x.date, x.base, x.land, x.landNow, x.avg, l.s, l.g, l.i, l.u, l.q, l.p, l.n].map(safeCell)))]]], `${APP} - ${bookName(b)} - ${today()}`);
 }
 const template = () => wbOut([['الدفتر', [['البيان', 'القيمة'], ...BK.slice(0, 9).map(([, t]) => [t, ''])], [26, 26]], ['المصروفات', [COLS.slice(1, 13).map(c => c[1]), [today(), 'الهيكل الخرساني', 'سقف الأرضي', 'أسمنت', 'خامات', 'اسم المورد', 'طن', 2, 4200, 8400, 'مدفوع', 'الأرضي']], W.slice(1, 13)]], 'نموذج استيراد دفتر البناء');
 const exDate = v => { if (v == null || v === '') return ''; if (typeof v === 'number') { const d = XLSX.SSF.parse_date_code(v); return d ? `${d.y}-${String(d.m).padStart(2, 0)}-${String(d.d).padStart(2, 0)}` : ''; } const s = lat(v).trim(); let m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/); if (m) return `${m[1]}-${m[2].padStart(2, 0)}-${m[3].padStart(2, 0)}`; m = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/); return m ? `${m[3]}-${m[2].padStart(2, 0)}-${m[1].padStart(2, 0)}` : ''; };
@@ -392,7 +464,7 @@ export function parseWB(buf) {
   const out = { org: !!wb.Sheets['المصروفات'], book: {}, rows: [], prices: [], deals: [], dues: [], skipped: 0 };
   const bk = aoa('الدفتر'); for (const r of bk) { const k = BK.find(x => x[1] === String(r[0]).trim()); if (k && r[1] !== '') out.book[k[0]] = /Area|Price/.test(k[0]) ? num(r[1]) : k[0] === 'created' ? exDate(r[1]) : k[0] === 'auth' || k[0] === 'land' ? (k[0] === 'auth' ? AUTH : LAND).find(a => a[1] === String(r[1]).trim())?.[0] || '' : lat(r[1]).trim(); }
   try { const j = JSON.parse(aoa('ضبط المتوسط')[1]?.[0] || '{}'); for (const k of ['split', 'adj', 'adjAdd']) if (j[k] && typeof j[k] === 'object') out.book[k] = j[k]; } catch (e) {}
-  const names = wb.Sheets['المصروفات'] ? ['المصروفات'] : wb.SheetNames.filter(n => !['الدفتر', 'أسعار اليوم', 'الاتفاقات', 'الأقساط', 'التفاصيل', 'بنود مضافة', 'ضبط المتوسط'].includes(n));
+  const names = wb.Sheets['المصروفات'] ? ['المصروفات'] : wb.SheetNames.filter(n => !['الدفتر', 'أسعار اليوم', 'الاتفاقات', 'الأقساط', 'التفاصيل', 'بنود مضافة', 'ضبط المتوسط', 'التسعيرات'].includes(n));
   for (const n of names) {
     const a = aoa(n), hi = a.findIndex(r => r.some(c => SYN.item.includes(String(c).trim())) && r.some(c => SYN.amount.includes(String(c).trim()))); if (hi < 0) continue;
     const H = {}; a[hi].forEach((c, i) => { const t = String(c).trim(); for (const [k, h] of COLS) if (H[k] === undefined && (h === t || SYN[k]?.includes(t))) H[k] = i; });
@@ -408,7 +480,8 @@ export function parseWB(buf) {
   out.nodes = aoa('بنود مضافة').slice(1).filter(r => STAGES.includes(String(r[0])) && r[1]).map(r => ({ stage: String(r[0]), path: String(r[1]) }));
   out.prices = aoa('أسعار اليوم').slice(1).filter(r => r[0] && num(r[1]) != null).map(r => ({ key: String(r[0]).trim(), price: num(r[1]), date: exDate(r[2]), source: String(r[3] ?? '') }));
   out.deals = aoa('الاتفاقات').slice(1).filter(r => r[0]).map(r => ({ id: String(r[0]), title: String(r[1]), party: String(r[2]), stage: String(r[3]), total: num(r[4]) || 0 }));
-  out.dues = aoa('الأقساط').slice(1).filter(r => r[0]).map(r => ({ id: String(r[0]), deal: String(r[1]), title: String(r[2]), amount: num(r[3]) || 0, date: exDate(r[4]) || today() })); return out;
+  out.dues = aoa('الأقساط').slice(1).filter(r => r[0]).map(r => ({ id: String(r[0]), deal: String(r[1]), title: String(r[2]), amount: num(r[3]) || 0, date: exDate(r[4]) || today() }));
+  const sn = new Map(); for (const r of aoa('التسعيرات').slice(1)) { if (!r[0] || num(r[13]) == null) continue; const k = String(r[0]); if (!sn.has(k)) sn.set(k, { id: k, name: String(r[1]), date: exDate(r[2]), base: String(r[3]), land: num(r[4]), landNow: num(r[5]), avg: num(r[6]), paid: 0, now: 0, lines: [] }); const x = sn.get(k), l = { s: String(r[7]), g: String(r[8]), i: String(r[9]), u: String(r[10]), q: num(r[11]), p: num(r[12]) || 0, n: num(r[13]) }; x.lines.push(l); x.paid = Math.round((x.paid + l.p) * 100) / 100; x.now = Math.round((x.now + l.n) * 100) / 100; } out.snaps = [...sn.values()]; return out;
 }
 function importFile() {
   const i = document.createElement('input'); i.type = 'file'; i.accept = '.xlsx,.xls'; i.onchange = async () => {
@@ -421,6 +494,7 @@ function importFile() {
       p.rows.forEach(({ id: rid, ...d }) => { const u = rid && recs.get(rid)?.book === id ? rid : rid ? id + ':' + rid : uid(); d.deal = own(d.deal); d.due = own(d.due); const o = recs.get(u); if (o && fd.mode === 'keep') { if (o.deleted) return; const add = Object.fromEntries(Object.entries(d).filter(([k, v]) => k !== 'review' && v !== '' && v != null && (o.data[k] === '' || o.data[k] == null) && ['src', 'node', 'pkey', 'pay', 'ok'].includes(k))); if (Object.keys(add).length) L.push({ ...o, data: { ...o.data, ...add } }); return; } L.push({ id: u, type: 'entry', book: id, data: d }); });
       const bo = recs.get(id); if (bo && ex && id === ex.id) { const miss = Object.fromEntries(Object.entries(p.book).filter(([k, v]) => v && !bo.data[k])); if (Object.keys(miss).length) L.push({ ...bo, data: { ...bo.data, ...miss } }); }
       p.deals.forEach(({ id: k, ...d }) => L.push({ id: own(k), type: 'deal', book: id, data: d })); p.dues.forEach(({ id: k, ...d }) => L.push({ id: own(k), type: 'due', book: id, data: { ...d, deal: own(d.deal) } }));
+      p.snaps.forEach(({ id: k, ...d }) => { const u = own(k); if (recs.get(u) && fd.mode === 'keep') return; L.push({ id: u, type: 'snap', book: id, data: { ...d, base: own(d.base) } }); });
       p.nodes.forEach(d => L.push({ id: 'node:' + d.stage + '|' + d.path, type: 'node', book: '', data: d })); p.prices.forEach(d => { const c = prices()[d.key]; if (!c || (d.date || '') >= (c.date || '')) L.push({ id: priceId(d.key), type: 'price', book: '', data: d }); });
       await save(L); S.book = id; S.page = 'home'; S.f = {}; toast(`تم استيراد ${fmt(p.rows.length)} عملية`);
     }, 'استيراد');
@@ -439,8 +513,19 @@ const ACT = {
   addnode: id => { const [stage, node] = id.split('|'); const t = node.split(' > ').pop(); entrySheet({}, { stage, node, party: ['الأرض', 'التراخيص والرسوم'].includes(stage) && !/بائع|سمسار|محام|نقابة|الضرائب|مواصلات|إكرام|بنك|الطيران|الحماية|الآثار|صحة توقيع/.test(node) ? book().data.authName || '' : '', item: t || '', kind: ['الأرض', 'التراخيص والرسوم', 'المرافق والعدادات'].includes(stage) ? 'رسوم' : /مصنعي|أتعاب|أجرة|رسومات|حفر/.test(t) || stage === 'التصميم والتجهيز' ? 'مصنعيات' : 'خامات' }); },
   newnode: id => { const [stage, p] = id.split('|'); sheet('بند فرعي جديد', `<p class="hint">تحت: ${esc([stage, p].filter(Boolean).join(' > '))}</p>${fld('t', 'اسم البند', '', 'required')}`, f => { const t = f.t.replace(/[>|]/g, ' ').trim(); if (!t) return 'اكتب اسم البند.'; const path = p ? p + ' > ' + t : t; put('node', '', { stage, path }, 'node:' + stage + '|' + path); (S.topen ??= new Set()).add(stage + '|' + p).add(stage + '|'); }); },
   topen: () => { S.topen = new Set(); visTree().forEach(n => { const w = k => { S.topen.add(n.t + '|' + k.p); k.c.forEach(w); }; w(n); }); render(); }, tclose: () => { S.topen = new Set(); render(); },
-  delrec: id => { del(recs.get(id)); render(); }, snap: () => { const v = valuation(); put('snap', S.book, { date: today(), paid: Math.round(v.paid), now: Math.round(v.now) }); render(); toast('حُفظ التقييم بتاريخ اليوم'); },
-  newprice: () => sheet('خامة أو مصنعية جديدة', `${fld('n', 'الاسم', '', 'placeholder="مثل: سيراميك أرضيات"')}<div class="f2">${fld('u', 'الوحدة', '', 'list="dlu"')}${fld('p', 'سعر اليوم', '', 'inputmode="decimal"')}</div><datalist id="dlu">${UNITS.map(u => `<option value="${u}">`).join('')}</datalist><p class="hint">بعد الإضافة اخترها في «التسعير بأسعار اليوم» داخل العمليات المناسبة.</p>`, f => { const p = num(f.p); if (!f.n.trim() || !(p > 0)) return 'اكتب الاسم والسعر.'; const key = f.n.trim() + ' | ' + (f.u.trim() || 'عدد'); put('price', '', { key, price: p, date: today(), source: 'إدخال يدوي' }, priceId(key)); }),
+  delrec: id => { del(recs.get(id)); render(); },
+  rnew: () => { const old = rpLoad(); rpNew(); go('reprice'); if (old && Object.keys(old.R).length) toast('بدأت تسعيرًا جديدًا', () => { S.rp = old; rpStore(); render(); }); },
+  rfrom: id => { rpNew({ base: id }); go('reprice'); }, rview: id => { S.rv = id; go('rview'); },
+  redit: id => { const x = recs.get(id).data; if (!x.lines) return toast('هذا تقييم قديم محفوظ كإجمالي فقط'); rpNew({ id, name: x.name, date: x.date, base: recs.get(x.base) && !recs.get(x.base).deleted ? x.base : '', land: x.land || null }); const M = new Map(x.lines.map(l => [[l.s, l.g, l.i, l.u].join(J), l])); rItems().forEach(o => { const l = M.get(o.key); if (l) rSet(o, l.n + o.p - l.p); }); rpStore(); go('reprice'); },
+  rdel: id => { del(recs.get(id)); go('val'); },
+  rtog: id => { const o = S.rp.open; o.has(id) ? o.delete(id) : o.add(id); render(); $(`[data-act=rtog][data-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true }); },
+  rsug: id => { const L = rOf(id); rApply(L, o => rSug(o).v, L.length > 1 && `طُبق المقترح على ${bnd(L.length).replace('ان', 'ين')}`); }, rreset: id => rApply(rOf(id), rBase, 'أُلغيت التعديلات'),
+  rall: () => { const v = rPct($('#rall').value); if (v != null) rApply(rItems(), o => rBase(o) * (1 + v / 100), `طُبقت ${sgn(v)} على كل البنود`); },
+  rselp: () => { const v = rPct($('#rselp').value), L = rItems().filter(o => S.rp.sel.has(o.key)); if (v != null) rApply(L, o => rBase(o) * (1 + v / 100), `طُبقت ${sgn(v)} على ${bnd(L.length).replace('ان', 'ين')}`); },
+  rsels: () => { const L = rItems().filter(o => S.rp.sel.has(o.key)); rApply(L, o => rSug(o).v, `طُبق المقترح على ${bnd(L.length).replace('ان', 'ين')}`); }, rselr: () => rApply(rItems().filter(o => S.rp.sel.has(o.key)), rBase, 'أُلغيت التعديلات'), rselx: () => { S.rp.sel.clear(); rPatch(); },
+  rsave: () => { const R = S.rp, T = rTot(); let name = R.name || rName(R.date); if (!name.includes(dm(R.date))) name += ' - ' + dm(R.date); const r = put('snap', S.book, { name, date: R.date, base: R.base, land: R.land, landNow: T.landNow && Math.round(T.landNow), avg: rAvg() && Math.round(rAvg()), paid: r2(T.paid), now: r2(T.now), lines: rItems().map(o => ({ s: o.s, g: o.g, i: o.i, u: o.u, q: o.q, p: o.p, n: rNow(o) })) }, R.id || undefined); rpDrop(); S.rv = r.id; go('rview'); toast('حُفظ التسعير'); },
+  rxls: id => { const x = recs.get(id).data, L = x.lines || []; wbOut([['التسعير', [['المرحلة', 'بند العمل', 'البند', 'الوحدة', 'الكمية', 'المدفوع', 'التسعير', 'نسبة التغير %'], ...L.map(l => [l.s, l.g, l.i, l.u, safeCell(l.q), l.p, l.n, r2(pctOf(l.n, l.p))]), ['الإجمالي', '', '', '', '', x.paid, x.now, r2(pctOf(x.now, x.paid))]], [22, 30, 40, 10, 10, 14, 14, 14]]], `${x.name || rName(x.date)} - ${bookName(book().data)}`); },
+  newprice: () => sheet('خامة أو مصنعية جديدة', `${fld('n', 'الاسم', '', 'placeholder="مثل: سيراميك أرضيات"')}<div class="f2">${fld('u', 'الوحدة', '', 'list="dlu"')}${fld('p', 'سعر اليوم', '', 'inputmode="decimal"')}</div><datalist id="dlu">${UNITS.map(u => `<option value="${u}">`).join('')}</datalist><p class="hint">بعد الإضافة اخترها في «الخامة في مقترحات التسعير» داخل العمليات المناسبة.</p>`, f => { const p = num(f.p); if (!f.n.trim() || !(p > 0)) return 'اكتب الاسم والسعر.'; const key = f.n.trim() + ' | ' + (f.u.trim() || 'عدد'); put('price', '', { key, price: p, date: today(), source: 'إدخال يدوي' }, priceId(key)); }),
   xrep: () => { const R = repRows(); wbOut([['التقرير', S.rep === 'mat' ? [['الخامة أو المصنعية', 'الكمية', 'أقل سعر', 'أعلى سعر', 'سعر اليوم', 'المدفوع'], ...R.map(r => [r.k, r.q, r.min, r.max, safeCell(prices()[r.k]?.price), r.v])] : [['البيان', 'العمليات', 'المبلغ'], ...R.map(r => [r.k, r.n, r.v]), ['الإجمالي', sum(R, r => r.n), sum(R, r => r.v)]], S.rep === 'mat' ? null : [36, 12, 16]]], `تقرير - ${bookName(book().data)} - ${today()}`); },
   check: () => go('check'), chkok: id => { const x = recs.get(id); save({ ...x, data: { ...x.data, ok: today(), review: '' } }); const c = S.chk; if (c.m === 'all') { c.i++; } c.id = null; render(); }, chkmv: d => { S.chk.i += +d; S.chk.id = null; render(); },
   copyref: async id => { const t = srcRef(recs.get(id).data.src); try { await navigator.clipboard.writeText(t); } catch (e) { const a = document.createElement('textarea'); a.value = t; document.body.append(a); a.select(); document.execCommand('copy'); a.remove(); } toast('نُسخ الموضع: الصقه في Ctrl+G داخل Excel'); },
@@ -453,9 +538,10 @@ document.addEventListener('click', e => {
   const t = e.target.closest('[data-go],[data-act],[data-open],[data-filter]'); if (!t) return; const d = t.dataset;
   if (d.open) { S.book = d.open; S.f = {}; go('home'); } else if (d.filter) { S.f = { [d.filter]: d.v }; go('list'); } else if (d.go) { if (d.go === 'list' && S.page !== 'list') S.f = {}; go(d.go); } else ACT[d.act]?.(d.id);
 });
-let qT; document.addEventListener('input', e => { if (e.target.id === 'q' || e.target.id === 'tq') { const id = e.target.id; clearTimeout(qT); qT = setTimeout(() => { id === 'q' ? S.f.q = e.target.value : S.tq = e.target.value; const p = e.target.selectionStart; render(); const q = $('#' + id); q.focus(); try { q.setSelectionRange(p, p); } catch (x) {} }, 250); } });
+let qT; document.addEventListener('input', e => { if (['q', 'tq', 'rq'].includes(e.target.id)) { const id = e.target.id; clearTimeout(qT); qT = setTimeout(() => { id === 'q' ? S.f.q = e.target.value : id === 'rq' ? S.rp.q = e.target.value : S.tq = e.target.value; const p = e.target.selectionStart; render(); const q = $('#' + id); q.focus(); try { q.setSelectionRange(p, p); } catch (x) {} }, 250); } });
 document.addEventListener('change', e => {
   const t = e.target, d = t.dataset;
+  if (d.rp) return rpChange(t);
   if (d.adj) { const a = adjList().find(k => k.k === d.adj), q = AOPT[a.sec][+t.value]; S.adj[d.adj] = { to: q[0], p: q[1] }; render(); $(`[data-adj="${CSS.escape(d.adj)}"][value="${t.value}"]`)?.focus({ preventScroll: true }); }
   else if (d.adjp) { const p = num(t.value.replace('%', '')); if (p == null || p < 0 || p > 100) { toast('اكتب نسبة من 0 إلى 100'); return render(); } S.adj[d.adjp] = p ? { to: 'f', p } : { to: 'b', p: 0 }; render(); }
   else if (t.id === 'adjadd') { if (t.value) { const r = book(); save({ ...r, data: { ...r.data, adjAdd: [...(r.data.adjAdd || []), t.value] } }); render(); } }
@@ -463,7 +549,7 @@ document.addEventListener('change', e => {
   else if (d.price) { const p = num(t.value); if (!(p > 0)) { toast('اكتب سعرًا صحيحًا'); return render(); } put('price', '', { key: d.price, price: p, date: today(), source: 'إدخال يدوي' }, priceId(d.price)); render(); }
   else if (d.cpi) { const p = num(t.value); if (p == null || p < -50 || p > 500) { toast('اكتب نسبة صحيحة'); return render(); } put('cpi', '', { ...(recs.get('cpi')?.data || {}), [d.cpi]: p }, 'cpi'); render(); }
 });
-document.addEventListener('keydown', e => { const d = $('.sheet'); if (!d) return; if (e.key === 'Escape') closeSheet(); if (e.key === 'Tab') { const f = $$('button,input,select,summary', d).filter(x => x.offsetParent); if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f.at(-1).focus(); } else if (!e.shiftKey && document.activeElement === f.at(-1)) { e.preventDefault(); f[0].focus(); } } });
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('#rall,#rselp')) return ACT[e.target.id](); if (e.key === 'Enter' && e.target.dataset.rp && e.target.tagName === 'INPUT') return e.target.blur(); const d = $('.sheet'); if (!d) return; if (e.key === 'Escape') closeSheet(); if (e.key === 'Tab') { const f = $$('button,input,select,summary', d).filter(x => x.offsetParent); if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f.at(-1).focus(); } else if (!e.shiftKey && document.activeElement === f.at(-1)) { e.preventDefault(); f[0].focus(); } } });
 addEventListener('popstate', e => { if ($('.sheet')) { closeSheet(); history.pushState({ p: S.page }, ''); return; } S.page = e.state?.p || 'home'; render(); });
 
 /* ---------- البداية ---------- */
