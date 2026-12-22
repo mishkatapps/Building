@@ -203,7 +203,7 @@ const NAV = [['home', 'الرئيسية'], ['list', 'المصروفات'], ['tre
 function shell(body) {
   const b = book();
   $('#app').innerHTML = `<header class="top"><button class="bookbtn" data-go="books" aria-label="تغيير المشروع"><span class="mk">${MARK}</span><span class="bn"><b>${esc(b ? bookName(b.data) : APP)}</b><i id="sync"></i></span>${b ? IC.swap : ''}</button>
-  ${b ? `<button class="btn pri addtop" data-act="add">${IC.plus}<span>تسجيل مصروف</span></button>` : ''}</header>
+  ${b ? `<span class="topb"><button class="btn ptop" data-go="books">المشروعات</button><button class="btn pri addtop" data-act="add">${IC.plus}<span>تسجيل مصروف</span></button></span>` : ''}</header>
   <main>${user && sub && S.page !== 'sub' && sub.state !== 'owner' && (locked() || subDays() <= 7) ? `<button class="notice" data-go="sub">${IC.warn}<span><b>${locked() ? 'انتهت مدة الاستخدام: العرض والتصدير فقط' : `باقي ${subDays()} أيام على انتهاء المدة`}</b><i>اضغط لتفعيل الاشتراك السنوي</i></span></button>` : ''}${body}</main>
   ${b ? `<nav>${NAV.map(([k, t]) => `<button data-go="${k}" ${S.page === k || k === 'val' && /^r(eprice|view)$/.test(S.page) ? 'aria-current="page"' : ''}>${IC[k]}<span>${t}</span></button>`).join('')}</nav><button class="fab" data-act="add" aria-label="تسجيل مصروف">${IC.plus}</button>` : ''}`;
   badge();

@@ -79,3 +79,5 @@ body:has(.decbar) #toast{bottom:auto;top:82px}
 .sheet h3{font-size:16px;color:var(--pet);margin:14px 0 8px}.sheet h3:first-child{margin-top:4px}.stg{border:1px solid var(--line);border-radius:11px;padding:0 14px;margin-bottom:12px}.stl{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:4px 12px;padding-bottom:12px}.stl .chk{min-height:38px;font-size:15px}.stl input{min-height:0}
 
 @media(max-width:520px){.f2.sg{grid-template-columns:1fr;gap:0}}
+
+.topb{display:flex;gap:10px;flex:none}.ptop{background:none;border-color:#ffffff80;color:#fff;min-height:44px;padding:6px 14px}.ptop:hover{border-color:#fff;background:#ffffff1a}
