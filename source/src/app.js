@@ -44,10 +44,19 @@ let idb = null, sb = null, user = null, recs = new Map(), syncing = false, syncE
 const openDB = name => new Promise((ok, no) => { const r = indexedDB.open(name, 1); r.onupgradeneeded = () => { r.result.createObjectStore('recs', { keyPath: 'id' }); r.result.createObjectStore('meta'); }; r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
 const tx = (store, mode, f) => new Promise((ok, no) => { if (!idb) return ok(null); const t = idb.transaction(store, mode), q = f(t.objectStore(store)); t.oncomplete = () => ok(q && q.result); t.onerror = t.onabort = () => no(t.error); });
 async function loadLocal(name) {
-  recs = new Map(); try { idb = await openDB(name); (await tx('recs', 'readonly', s => s.getAll()) || []).forEach(r => recs.set(r.id, r)); const up = [...recs.values()].filter(r => r.type === 'entry' && !r.deleted).map(r => ({ r, d: upgrade(r.data) })).filter(o => o.d !== o.r.data).map(o => ({ ...o.r, data: o.d })); if (up.length) await save(up); } catch (e) { idb = null; toast('المتصفح لا يسمح بالحفظ على هذا الجهاز. صدّر نسخة قبل الإغلاق.'); }
+  recs = new Map(); try { idb = await openDB(name); (await tx('recs', 'readonly', s => s.getAll()) || []).forEach(r => recs.set(r.id, r)); const up = [...recs.values()].filter(r => r.type === 'entry' && !r.deleted).map(r => ({ r, d: upgrade(r.data) })).filter(o => o.d !== o.r.data).map(o => ({ ...o.r, data: o.d })); if (up.length) await saveNow(up); } catch (e) { idb = null; toast('المتصفح لا يسمح بالحفظ على هذا الجهاز. صدّر نسخة قبل الإغلاق.'); }
 }
 const alive = (type, book) => [...recs.values()].filter(r => r.type === type && !r.deleted && (book === undefined || r.book === book));
-async function save(list) {
+// الاشتراك: القفل الفعلي في قاعدة البيانات (bld_active)، وهذا لعرضه للمستخدم
+let sub = null, price = null;
+const subKey = () => 'bld-sub-' + (user?.id || '');
+const subUntil = () => { if (!sub) return null; const a = sub.paid_until ? Date.parse(sub.paid_until) : 0, b = Date.parse(sub.trial_ends_at) || 0; return Math.max(a, b); };
+const locked = () => !!(user && sub && sub.state !== 'owner' && (sub.state === 'blocked' || subUntil() <= Date.now()));
+const subDays = () => Math.max(0, Math.ceil((subUntil() - Date.now()) / 864e5));
+const setSub = d => { sub = d; try { localStorage.setItem(subKey(), JSON.stringify(d)); } catch (e) {} };
+async function loadSub() { try { if (!sub) sub = JSON.parse(localStorage.getItem(subKey()) || 'null'); } catch (e) {} try { const [a, b] = await Promise.all([sb.rpc('bld_status'), sb.from('bld_pricing').select('*').maybeSingle()]); if (a.data) setSub(a.data); if (b.data) price = b.data; } catch (e) {} }
+function save(list) { if (locked()) { closeSheet(); go('sub'); toast(sub.state === 'blocked' ? 'الحساب موقوف، ولم يُحفظ التعديل' : 'انتهت مدة الاستخدام، ولم يُحفظ التعديل'); throw new Error('LOCKED'); } return saveNow(list); }
+async function saveNow(list) {
   const now = Date.now(); list = [].concat(list).map(r => ({ deleted: false, ...r, updated: now, dirty: 1 }));
   list.forEach(r => recs.set(r.id, r)); memo = {};
   try { await tx('recs', 'readwrite', s => { list.forEach(r => s.put(r)); }); } catch (e) { toast('تعذّر الحفظ على الجهاز. المساحة قد تكون ممتلئة.'); }
@@ -58,7 +67,7 @@ const del = r => { save({ ...r, deleted: true }); toast('تم الحذف', () =>
 async function sync() {
   if (!user || syncing) return; syncing = true; syncErr = ''; badge(); let changed = false;
   try {
-    const d = [...recs.values()].filter(r => r.dirty);
+    const d = locked() ? [] : [...recs.values()].filter(r => r.dirty);
     for (let i = 0; i < d.length; i += 200) {
       const part = d.slice(i, i + 200);
       const { error } = await sb.from('bld_records').upsert(part.map(r => ({ user_id: user.id, id: r.id, book_id: r.book || '', type: r.type, data: r.data, deleted: !!r.deleted, updated_at: r.updated })));
@@ -133,7 +142,7 @@ function shell(body) {
   const b = book();
   $('#app').innerHTML = `<header class="top"><button class="bookbtn" data-go="books" aria-label="تغيير الدفتر"><span class="mk">${MARK}</span><span class="bn"><b>${esc(b ? bookName(b.data) : APP)}</b><i id="sync"></i></span>${b ? IC.swap : ''}</button>
   ${b ? `<button class="btn pri addtop" data-act="add">${IC.plus}<span>تسجيل مصروف</span></button>` : ''}</header>
-  <main>${body}</main>
+  <main>${user && sub && S.page !== 'sub' && sub.state !== 'owner' && (locked() || subDays() <= 7) ? `<button class="notice" data-go="sub">${IC.warn}<span><b>${locked() ? 'انتهت مدة الاستخدام: العرض والتصدير فقط' : `باقي ${subDays()} أيام على انتهاء المدة`}</b><i>اضغط لتفعيل الاشتراك السنوي</i></span></button>` : ''}${body}</main>
   ${b ? `<nav>${NAV.map(([k, t]) => `<button data-go="${k}" ${S.page === k ? 'aria-current="page"' : ''}>${IC[k]}<span>${t}</span></button>`).join('')}</nav><button class="fab" data-act="add" aria-label="تسجيل مصروف">${IC.plus}</button>` : ''}`;
   badge();
 }
@@ -197,6 +206,14 @@ const P = {
     ${PH.map(([t, a, b]) => { const h = T.slice(a, b).map(n => line(n.t, n, 0)).join(''); return h ? `<section class="card tree"><h2>${t}</h2><ul>${h}</ul></section>` : ''; }).join('') || '<p class="hint">لا يوجد بند بهذا الاسم. يمكنك إضافته تحت أي فرع.</p>'}`);
     $$('.tree details').forEach(d => d.ontoggle = () => { S.topen ??= new Set(); d.open ? S.topen.add(d.dataset.k) : S.topen.delete(d.dataset.k); });
   },
+  sub() {
+    const st = { owner: ['حساب صاحب التطبيق', 'مفتوح دائمًا'], paid: ['اشتراكك سارٍ', `حتى ${new Date(subUntil()).toLocaleDateString('en-GB')} · باقي ${subDays()} يومًا`], trial: ['الفترة التجريبية', `باقي ${subDays()} يومًا، حتى ${new Date(subUntil()).toLocaleDateString('en-GB')}`], expired: ['انتهت مدة الاستخدام', 'بياناتك محفوظة، ويمكنك عرضها وتصديرها. للتسجيل والتعديل فعّل الاشتراك.'], blocked: ['الحساب موقوف', 'تواصل مع مشكاة: mishkatapps@gmail.com'] }[locked() && sub.state !== 'blocked' ? 'expired' : sub?.state] || ['الاشتراك', 'تعذّرت قراءة حالة الاشتراك. تحقق من الإنترنت.'];
+    const t = today(), off = price && price.discount_percent > 0 && price.discount_from <= t && price.discount_to >= t, y = price?.year_price, net = off ? Math.round(y * (1 - price.discount_percent / 100)) : y;
+    shell(`<div class="hd"><h1>الاشتراك</h1></div><section class="hero"><div><strong class="st">${st[0]}</strong><i>${esc(st[1])}</i></div>${y != null ? `<dl><div class="now"><dt>الاشتراك السنوي</dt><dd>${off ? `<s>${fmt(y)}</s> ` : ''}${fmt(net)} <small>${esc(price.currency)}</small></dd></div>${off ? `<div><dt>خصم ${fmt(price.discount_percent)}%</dt><dd>حتى ${dm(price.discount_to)}</dd></div>` : ''}</dl>` : ''}</section>
+    ${sub?.state === 'owner' || sub?.state === 'blocked' ? '' : `<div class="g2"><section class="card"><h2>1. ادفع الاشتراك</h2><p class="pre">${esc(price?.payment_info || '')}</p><p class="hint">بريد حسابك الذي ترسله مع صورة التحويل:</p><p><b dir="ltr">${esc(user?.email || '')}</b></p><div class="btns"><a class="btn" href="mailto:mishkatapps@gmail.com?subject=${encodeURIComponent('اشتراك دفتر البناء')}&body=${encodeURIComponent('بريد حسابي: ' + (user?.email || '') + '\nأرفقت صورة التحويل.')}">إرسال رسالة بالبريد</a></div></section>
+    <section class="card"><h2>2. فعّل بالكود</h2><form id="redeem"><label class="f"><span>كود التفعيل</span><input name="code" dir="ltr" autocomplete="off" placeholder="BLD-XXXX-XXXX-XXXX"></label><p class="err" role="alert"></p><button class="btn pri">تفعيل</button></form><p class="hint">يضيف الكود سنة كاملة بعد نهاية مدتك الحالية، فلا تضيع الأيام المتبقية.</p></section></div>`}`);
+    const f = $('#redeem'); if (f) f.onsubmit = async e => { e.preventDefault(); const c = f.elements.code.value.trim(), b = $('button', f); if (!c) return $('.err', f).textContent = 'اكتب الكود.'; b.disabled = true; try { const { data, error } = await sb.rpc('bld_redeem', { p_code: c }); if (error) throw error; setSub(data); toast('تم التفعيل، شكرًا لك'); render(); sync(); } catch (x) { $('.err', f).textContent = navigator.onLine ? (x.message || 'تعذّر التفعيل') : 'لا يوجد اتصال بالإنترنت.'; b.disabled = false; } };
+  },
   avg() {
     const b = book().data, D = S.adj ??= structuredClone(b.split || {}), o = adjCalc(D), base = o.b + o.f + o.x, A = b.builtArea, L = adjList(), dirty = JSON.stringify(D) !== JSON.stringify(b.split || {}), left = L.filter(a => o.sum[a.k] && !D[a.k]).length;
     const rowsOf = sec => L.filter(a => a.sec === sec && o.sum[a.k]).map(a => { const c = D[a.k], opts = AOPT[sec], v = o.sum[a.k], custom = c?.to === 'f' && !opts.some(q => q[0] === 'f' && q[1] === c.p), share = c?.to === 'f' ? v * c.p / 100 : 0;
@@ -257,7 +274,7 @@ const P = {
   set() {
     shell(`<div class="hd"><h1>الإعدادات</h1></div><div class="g2"><section class="card"><h2>بيانات الدفتر</h2><p>${esc(bookName(book().data))}</p><div class="btns"><button class="btn" data-act="editbook">تعديل بيانات القطعة</button><button class="btn" data-act="avg">ضبط متوسط المتر</button><button class="btn" data-go="books">كل الدفاتر</button><button class="btn dan" data-act="delbook">حذف الدفتر</button></div></section>
     <section class="card"><h2>الاستيراد والتصدير</h2><p class="hint">ملف التصدير هو نفسه نسختك الاحتياطية، ويمكن استيراده في أي وقت. صور الإيصالات لا تدخل فيه.</p><div class="btns"><button class="btn pri" data-act="export">تصدير الدفتر إلى Excel</button><button class="btn" data-act="import">استيراد من Excel</button><button class="btn" data-act="template">تنزيل نموذج فارغ</button></div></section>${entries().some(x => x.src) ? `<section class="card"><h2>المطابقة مع Excel</h2><p class="hint">راجع كل عملية أمام صفها في ملفك الأصلي: ${fmt(entries().filter(x => x.ok).length)} من ${fmt(entries().filter(x => x.src).length)} تمت.</p><div class="btns"><button class="btn" data-act="check">بدء المطابقة</button></div></section>` : ''}
-    <section class="card"><h2>الحساب</h2>${user ? `<p>${esc(user.email)}</p><p class="hint">بياناتك محفوظة في حسابك، ولا يراها أي مستخدم آخر.</p><div class="btns"><button class="btn" data-act="sync">مزامنة الآن</button><button class="btn" data-act="logout">تسجيل الخروج</button></div>${syncErr && syncErr !== 'offline' ? `<p class="hint">آخر خطأ: ${esc(syncErr)}</p>` : ''}` : `<p class="hint">تعمل الآن على هذا الجهاز فقط. صدّر نسخة Excel بانتظام.</p>${CLOUD ? '<div class="btns"><button class="btn" data-act="login">الدخول بحساب Google</button></div>' : ''}`}</section></div>${foot()}`);
+    <section class="card"><h2>الحساب</h2>${user ? `<p>${esc(user.email)}</p><p class="hint">بياناتك محفوظة في حسابك، ولا يراها أي مستخدم آخر.</p><div class="btns"><button class="btn" data-go="sub">الاشتراك</button><button class="btn" data-act="sync">مزامنة الآن</button><button class="btn" data-act="logout">تسجيل الخروج</button></div>${syncErr && syncErr !== 'offline' ? `<p class="hint">آخر خطأ: ${esc(syncErr)}</p>` : ''}` : `<p class="hint">تعمل الآن على هذا الجهاز فقط. صدّر نسخة Excel بانتظام.</p>${CLOUD ? '<div class="btns"><button class="btn" data-act="login">الدخول بحساب Google</button></div>' : ''}`}</section></div>${foot()}`);
   }
 };
 const foot = () => `<footer><img src="${LOGO}" alt="مشكاة - Mishkat Apps"><span>من تطبيقات مشكاة<i>mishkatapps@gmail.com</i></span></footer>`;
@@ -276,7 +293,7 @@ function repTable(tot) {
   return `<div class="tw"><table><thead><tr><th>البيان</th><th>العمليات</th><th>المبلغ (ج.م)</th><th>النسبة</th></tr></thead><tbody>${R.map(r => `<tr ${link && !/غير محدد|بلا/.test(r.k) || S.rep === 'place' ? `class="clk" data-filter="${link}" data-v="${esc(r.k)}"` : ''}><td>${esc(S.rep === 'month' ? monthName(r.k) : r.k)}<i class="mini" style="width:${Math.abs(r.v) / mx * 100}%"></i></td><td>${r.n}</td><td>${neg(r.v)}</td><td>${neg(tot ? r.v / tot * 100 : 0, 1)}%</td></tr>`).join('')}</tbody><tfoot><tr><td>الإجمالي</td><td>${sum(R, r => r.n)}</td><td>${neg(tot)}</td><td>100%</td></tr></tfoot></table></div>`;
 }
 let lastPage = '';
-function render() { if (!S.book || !recs.get(S.book) || recs.get(S.book).deleted) { S.book = null; S.page = 'books'; } memo = {}; const y = scrollY; P[S.page](); scrollTo(0, lastPage === S.page ? y : 0); lastPage = S.page; try { localStorage.setItem('bld', JSON.stringify({ book: S.book })); } catch (e) {} }
+function render() { if (S.page !== 'sub' && (!S.book || !recs.get(S.book) || recs.get(S.book).deleted)) { S.book = null; S.page = 'books'; } memo = {}; const y = scrollY; P[S.page](); scrollTo(0, lastPage === S.page ? y : 0); lastPage = S.page; try { localStorage.setItem('bld', JSON.stringify({ book: S.book })); } catch (e) {} }
 function go(p) { S.page = p; if (p !== 'list') S.n = 80; closeSheet(true); render(); history.pushState({ p }, ''); }
 
 /* ---------- النوافذ ---------- */
@@ -284,7 +301,7 @@ function sheet(title, html, onSave, saveText = 'حفظ') {
   closeSheet(true); const d = document.createElement('div'); d.className = 'sheet'; const back = document.activeElement;
   d.innerHTML = `<form role="dialog" aria-modal="true" aria-label="${esc(title)}" novalidate><div class="sh"><h2>${esc(title)}</h2><button type="button" class="ico" data-x aria-label="إغلاق">${IC.x}</button></div><div class="sb">${html}</div><div class="sf"><p class="err" role="alert"></p>${onSave ? `<button class="btn pri">${saveText}</button>` : ''}<button type="button" class="btn" data-x>إلغاء</button></div></form>`;
   document.body.append(d); document.body.classList.add('lock'); d._back = back; d.onclick = e => { if (e.target === d || e.target.closest('[data-x]')) closeSheet(); };
-  $('form', d).onsubmit = async e => { e.preventDefault(); const fd = Object.fromEntries(new FormData(e.target)); const er = await onSave?.(fd, e.target); if (er) { $('.err', d).textContent = er; return; } closeSheet(true); render(); };
+  $('form', d).onsubmit = async e => { e.preventDefault(); const fd = Object.fromEntries(new FormData(e.target)); const er = await Promise.resolve().then(() => onSave?.(fd, e.target)).catch(x => { if (x.message === 'LOCKED') return 'LOCKED'; throw x; }); if (er === 'LOCKED') return; if (er) { $('.err', d).textContent = er; return; } closeSheet(true); render(); };
   if (matchMedia('(min-width:800px)').matches) $('input,select', $('.sb', d))?.focus(); else $('[data-x]', d).focus(); return d;
 }
 function closeSheet() { const d = $('.sheet'); if (!d) return; document.body.classList.remove('lock'); d.remove(); d._back?.focus?.(); }
@@ -430,6 +447,8 @@ const ACT = {
   delbook: () => { const b = book(), n = entries().length; if (prompt(`سيُحذف الدفتر و${n} عملية. صدّر نسخة أولًا. للتأكيد اكتب رقم القطعة: ${b.data.plot || 'حذف'}`) !== (b.data.plot || 'حذف')) return; save([b, ...[...recs.values()].filter(r => r.book === b.id && !r.deleted)].map(r => ({ ...r, deleted: true }))); S.book = null; S.page = 'books'; render(); },
   login: () => login(), logout: async () => { await sync(); if ([...recs.values()].some(r => r.dirty) && !confirm('بعض التعديلات لم تصل إلى حسابك بعد. الخروج الآن؟ ستبقى محفوظة على هذا الجهاز.')) return; await sb.auth.signOut(); location.reload(); }
 };
+addEventListener('error', e => { if (/LOCKED/.test(e.message)) e.preventDefault(); });
+addEventListener('unhandledrejection', e => { if (e.reason?.message === 'LOCKED') e.preventDefault(); });
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-go],[data-act],[data-open],[data-filter]'); if (!t) return; const d = t.dataset;
   if (d.open) { S.book = d.open; S.f = {}; go('home'); } else if (d.filter) { S.f = { [d.filter]: d.v }; go('list'); } else if (d.go) { if (d.go === 'list' && S.page !== 'list') S.f = {}; go(d.go); } else ACT[d.act]?.(d.id);
@@ -450,14 +469,14 @@ addEventListener('popstate', e => { if ($('.sheet')) { closeSheet(); history.pus
 /* ---------- البداية ---------- */
 const login = async () => { const { error } = await sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.origin + location.pathname, queryParams: { prompt: 'select_account' } } }); if (error) toast('تعذّر فتح تسجيل الدخول: ' + error.message); };
 function welcome() {
-  $('#app').innerHTML = `<div class="welcome"><div class="wl"><span class="mk">${MARK}</span><h1>${APP}</h1><p>كل جنيه في بناء بيتك، من كراسة الشروط إلى آخر مفتاح.</p><button class="gbtn" id="g"><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>الدخول بحساب Google</button><button class="link inv" id="l">تجربة على هذا الجهاز بدون حساب</button></div>${foot()}</div>`;
-  $('#g').onclick = login; $('#l').onclick = async () => { await loadLocal('bld-local'); begin(); };
+  $('#app').innerHTML = `<div class="welcome"><div class="wl"><span class="mk">${MARK}</span><h1>${APP}</h1><p>كل جنيه في بناء بيتك، من كراسة الشروط إلى آخر مفتاح.</p><button class="gbtn" id="g"><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>الدخول بحساب Google</button><p class="tr">جرّبه 30 يومًا مجانًا، دون بطاقة دفع.</p></div>${foot()}</div>`;
+  $('#g').onclick = login; sb.from('bld_pricing').select('trial_days,year_price,currency').maybeSingle().then(({ data: d }) => { if (d && $('.tr')) $('.tr').textContent = `جرّبه ${d.trial_days} يومًا مجانًا${d.year_price != null ? `، ثم ${fmt(d.year_price)} ${d.currency} في السنة` : ''}.`; }, () => {});
 }
 function begin() { let s = {}; try { s = JSON.parse(localStorage.getItem('bld') || '{}'); } catch (e) {} const bs = books(); S.book = bs.some(b => b.id === s.book) ? s.book : bs.length === 1 ? bs[0].id : null; S.page = S.book ? 'home' : 'books'; history.replaceState({ p: S.page }, ''); render(); }
 (async () => {
   if (CLOUD) {
     sb = createClient(SB_URL, SB_KEY); const { data } = await sb.auth.getSession(); user = data.session?.user || null; if (location.search.includes('code=') || location.hash.includes('access_token')) history.replaceState({}, '', location.pathname);
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-    if (!user) return welcome(); await loadLocal('bld-' + user.id); begin(); await sync(); if (!S.book) begin(); setInterval(() => document.visibilityState === 'visible' && sync(), 60000); addEventListener('online', sync); document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && sync());
+    if (!user) return welcome(); const sp = loadSub(); await loadLocal('bld-' + user.id); begin(); await sp; if (!$('.sheet')) render(); await sync(); if (!S.book) begin(); setInterval(() => document.visibilityState === 'visible' && sync(), 60000); setInterval(() => document.visibilityState === 'visible' && loadSub(), 36e5); addEventListener('online', sync); document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && sync());
   } else { await loadLocal('bld-local'); begin(); }
 })();

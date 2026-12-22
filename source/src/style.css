@@ -63,3 +63,6 @@ footer{display:flex;align-items:center;gap:12px;color:var(--mut);font-size:14.5p
 @media(min-width:800px){.dr{grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:24px;padding:18px 22px}.decbar{bottom:16px}}
 
 .chips{display:flex;flex-wrap:wrap;gap:8px;align-content:start}.chips label{display:flex;align-items:center;gap:8px;min-height:46px;padding:6px 13px;border:1.5px solid #b9c6c6;border-radius:11px;cursor:pointer;font-weight:600;font-size:15px}.chips label:hover{border-color:var(--pet)}.chips label.on{border-color:var(--pet);background:#e3eef0}.chips input[type=radio]{min-height:0;width:18px;height:18px;margin:0;accent-color:var(--pet)}.chips em{font-style:normal;font-size:12px;background:var(--pet);color:#fff;border-radius:6px;padding:1px 6px;white-space:nowrap}.chips .cp input{width:70px;min-height:34px;padding:2px 8px;text-align:center}.dec .rh{border-bottom:1px solid var(--line)}.hero .link.inv{min-height:34px;font-size:15px}
+
+.pre{white-space:pre-line}.hero s{opacity:.65;font-weight:500;font-size:.8em}a.btn{text-decoration:none;color:inherit}.wl .tr{font-size:15px;opacity:.85}
+.hero .st{font-size:26px}
